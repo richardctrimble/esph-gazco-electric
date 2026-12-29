@@ -11,6 +11,7 @@ web_server:
   version: 3
 
 esphome:
+  includes: [gazco_receiver.h]
 
 esp32:
   board: ttgo-lora32-v21
@@ -412,28 +413,15 @@ remote_receiver:
     number: GPIO32
     allow_other_uses: true
   dump: []
-  tolerance: 30%
-  filter: 100us
-  idle: 10ms
+  filter: 30us
+  rmt_symbols: 384
+  receive_symbols: 384
+  idle: 7ms
   buffer_size: 20kB
   on_raw:
     then:
       - lambda: |-
-          // ==========================================
-          // GAZCO RF RECEIVER — Mark-width decoder
-          // ==========================================
-          // Mark width thresholds (from real remote captures):
-          //   Preamble: 333-507us  -> >= 320us
-          //   Data '0': 120-307us  -> < 450us
-          //   Data '1': 560-707us  -> >= 450us
-          // ==========================================
-
-          const int MIN_PULSES = 60;
-          const int MAX_PULSE = 2000;
-          const int PREAMBLE_THRESH = 320;
-          const int DATA_THRESH = 450;
-
-          if (x.size() < MIN_PULSES) return;
+          if (x.size() < 60) return;
 
           // Read debug level once
           std::string dbg = id(debug_level).current_option();
@@ -442,96 +430,31 @@ remote_receiver:
 
           // ---- Verbose: raw pulse dump ----
           if (verbose) {
-            ESP_LOGI("gazco", "=== RAW PULSES (%d) ===", x.size());
+            ESP_LOGI("gazco", "=== RAW PULSES (%zu) ===", x.size());
             for (size_t i = 0; i < x.size(); i += 30) {
               std::string chunk = "";
               size_t end = std::min(i + 30, x.size());
               for (size_t j = i; j < end; j++) {
-                char buf[10];
-                sprintf(buf, "%d,", x[j]);
+                char buf[16];
+                snprintf(buf, sizeof(buf), "%ld,", static_cast<long>(x[j]));
                 chunk += buf;
               }
               if (!chunk.empty()) chunk.pop_back();
-              ESP_LOGI("gazco", "  [%d-%d]: %s", i, end-1, chunk.c_str());
+              ESP_LOGI("gazco", "  [%zu-%zu]: %s", i, end-1, chunk.c_str());
             }
           }
 
-          // ---- Find preamble end ----
-          int preamble_count = 0;
-          size_t data_start = 0;
-
-          for (size_t i = 0; i + 1 < x.size(); i += 2) {
-            int mark = abs(x[i]);
-            int space = abs(x[i + 1]);
-            if (mark > MAX_PULSE || space > MAX_PULSE) continue;
-
-            if (mark >= PREAMBLE_THRESH) {
-              preamble_count++;
-            } else {
-              data_start = i;
-              break;
-            }
-          }
-
-          // ---- Decode data bits ----
-          std::string bits = "";
-          std::string verbose_pairs = "";
-
-          for (size_t i = data_start; i + 1 < x.size(); i += 2) {
-            int mark = abs(x[i]);
-            int space = abs(x[i + 1]);
-            if (mark > MAX_PULSE || space > MAX_PULSE) continue;
-
-            char bit_ch = (mark >= DATA_THRESH) ? '1' : '0';
-            bits += bit_ch;
-
-            if (bits.length() <= 20 && verbose) {
-              char dbuf[24];
-              sprintf(dbuf, "[%d,%d]=%c ", mark, space, bit_ch);
-              verbose_pairs += dbuf;
-            }
-          }
-
-          if (verbose) {
-            ESP_LOGI("gazco", "First 20 data pairs: %s", verbose_pairs.c_str());
-          }
-
-          // ---- Extract Unit ID from first 16 bits ----
-          std::string id_str = "????";
-          int id_val = 0;
-          if (bits.length() >= 16) {
-            std::string id_bits = bits.substr(0, 16);
-            id_val = (int)strtoul(id_bits.c_str(), nullptr, 2);
-            char uid_buf[8];
-            sprintf(uid_buf, "%04X", id_val);
-            id_str = uid_buf;
-          }
-
-          // ---- Quality indicator ----
-          const char* quality = "OK";
-          if (bits.length() < 46) quality = "SHORT";
-          else if (bits.length() > 66) quality = "LONG";
-
-          // ---- Extract payload bytes (after 16-bit Unit ID) ----
-          int pb[8] = {0};
-          int pb_count = 0;
-          for (size_t i = 16; i < bits.length() && pb_count < 8; i += 8) {
-            size_t avail = std::min((size_t)8, bits.length() - i);
-            std::string byte_bits = bits.substr(i, avail);
-            if (avail < 8) byte_bits.append(8 - avail, '0');
-            pb[pb_count++] = (int)strtoul(byte_bits.c_str(), nullptr, 2);
-          }
-
-          // ---- Checksum verification ----
-          bool chk_ok = false;
-          if (pb_count >= 5) {
-            int expected = ((id_val >> 8) + (id_val & 0xFF)
-                + pb[0] + pb[1] + pb[2] + pb[3] + 0x55) & 0xFF;
-            chk_ok = (pb[4] == expected);
-          }
-
-          // ---- Filter: skip invalid packets if "Valid Only" ----
+          const auto frame = gazco::decode(x);
+          const bool chk_ok = frame.valid();
           if (valid_only && !chk_ok) return;
+
+          const auto *pb = frame.bytes.data() + 2;
+          const int pb_count = frame.bits >= 16 ? (frame.bits - 16) / 8 : 0;
+          char id_str[8] = "????";
+          if (frame.bits >= 16) {
+            snprintf(id_str, sizeof(id_str), "%02X%02X", frame.bytes[0], frame.bytes[1]);
+          }
+          const char *quality = frame.bits == 64 ? (chk_ok ? "OK" : "BAD") : "SHORT";
 
           // ---- Increment counter ----
           id(packet_count_gl)++;
@@ -540,13 +463,13 @@ remote_receiver:
 
           // ---- Log packet summary ----
           char summary[200];
-          sprintf(summary, "PKT#%d [%s] | ID:0x%s | P:%d | %d bits | B0:%02X B1:%02X B2:%02X B3:%02X",
-                  pkt_num, quality, id_str.c_str(), preamble_count,
-                  (int)bits.length(), pb[0], pb[1], pb[2], pb[3]);
+          snprintf(summary, sizeof(summary), "PKT#%d [%s] | ID:0x%s | P:%u | %u bits | B0:%02X B1:%02X B2:%02X B3:%02X",
+                  pkt_num, quality, id_str, frame.preamble_periods,
+                  frame.bits, pb[0], pb[1], pb[2], pb[3]);
           std::string extra = "";
           for (int i = 4; i < pb_count; i++) {
-            char ebuf[12];
-            sprintf(ebuf, " B%d:%02X", i, pb[i]);
+            char ebuf[16];
+            snprintf(ebuf, sizeof(ebuf), " B%d:%02X", i, pb[i]);
             extra += ebuf;
           }
           ESP_LOGI("gazco", "%s%s", summary, extra.c_str());
@@ -589,24 +512,25 @@ remote_receiver:
 
           // ---- Verbose: binary dump ----
           if (verbose) {
-            if (bits.length() > 16) {
-              ESP_LOGI("gazco", "  Binary: %s | %s", bits.substr(0, 16).c_str(), bits.substr(16).c_str());
-            } else {
-              ESP_LOGI("gazco", "  Binary: %s", bits.c_str());
+            std::string bits;
+            for (unsigned i = 0; i < frame.bits; ++i) {
+              if (i == 16) bits += " | ";
+              bits += (frame.bytes[i / 8] & (0x80 >> (i % 8))) ? '1' : '0';
             }
+            ESP_LOGI("gazco", "  Binary: %s", bits.c_str());
           }
 
           // ---- Update timestamp ----
           auto time = id(sntp_time).now();
-+         if (time.is_valid()) {
-+           char buf[32];
-+           snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ",
-+                    time.year, time.month, time.day_of_month,
-+                    time.hour, time.minute, time.second);
-+           id(last_packet_received).publish_state(buf);
-+         } else {
-+           id(last_packet_received).publish_state("--:--:--");
-+         }
+          if (time.is_valid()) {
+            char buf[32];
+            snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ",
+                     time.year, time.month, time.day_of_month,
+                     time.hour, time.minute, time.second);
+            id(last_packet_received).publish_state(buf);
+          } else {
+            id(last_packet_received).publish_state("--:--:--");
+          }
 
 # ================================================================================
 # TRANSMITTER — Half-duplex on GPIO32 (shared with receiver)

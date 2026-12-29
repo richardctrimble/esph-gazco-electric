@@ -105,17 +105,17 @@ Cmd = 0, B0 = ((0×8+FC)<<3)|0, B2 lower 2 = 0
 
 ## Receiver
 
-The decoder uses a "first-short-mark" strategy for preamble detection:
+Keep `gazco_receiver.h` alongside `minibuddy-gazco.yaml` and `_base.yaml` when building the firmware.
 
-1. Scan marks from the start — marks ≥ 320 µs are preamble
-2. First mark < 320 µs signals end of preamble, start of data
-3. Data marks: < 450 µs = `0`, ≥ 450 µs = `1`
-4. Extract 64 data bits, verify checksum
+A late rising edge can make a mark look too short, but the preceding gap gets longer by the same amount. The decoder measures the time between falling edges, so it can still distinguish a zero (about 750 µs) from a one (about 1140 µs). It recognises the preamble by its timing, which also works when the unit ID starts with a one.
 
-Mark-width thresholds from real remote captures:
-- Preamble marks: 333–507 µs
-- Data '0' marks: 120–307 µs
-- Data '1' marks: 560–707 µs
+The receiver reserves 384 RMT symbols for each capture. A 30 µs input filter preserves short marks, and the decoder joins parts of a mark separated by a dropout shorter than 100 µs. A valid packet needs all 64 bits, including the checksum and its complement.
+
+To run the receiver tests locally from the repository root, use a C++17 compiler.
+
+```sh
+c++ -std=c++17 tests/receiver.cpp -o /tmp/gazco-receiver-test && /tmp/gazco-receiver-test
+```
 
 ### Debug Level
 
@@ -123,7 +123,7 @@ Controls receiver output verbosity:
 
 - **Valid Only**: checksum-verified packets only
 - **All Packets**: all decoded packets regardless of checksum
-- **Verbose**: raw pulse data, timing pairs, and binary dumps
+- **Verbose**: raw pulse timings and binary dumps
 
 ## Unit ID Configuration
 
